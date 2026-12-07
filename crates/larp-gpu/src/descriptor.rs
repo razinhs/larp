@@ -1502,14 +1502,57 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// All 8 words of a view heap slot read once atomically under the stripe
+/// seqlock ([`read_record`]), so callers that inspect carried metadata and
+/// then fall back to decoding the [`View`] (e.g. `bytes_word` + `list_entry`,
+/// `read_entry`, `view_entry`) pay one seqlock fence instead of two or three.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotRecord {
+    words: [u32; 8],
+}
+
+impl SlotRecord {
+    /// Reads the 32-byte record at `handle` once under the stripe seqlock.
+    #[inline]
+    pub(crate) fn read(handle: u64) -> Self {
+        Self { words: read_record::<8>(handle) }
+    }
+
+    /// The raw 32-byte snapshot as `[u64; 4]` (for `Built::records` equality).
+    #[inline]
+    pub(crate) fn raw_u64x4(&self) -> [u64; 4] {
+        // SAFETY: `[u32; 8]` and `[u64; 4]` have identical 32-byte layout.
+        unsafe { std::mem::transmute(self.words) }
+    }
+
+    /// Returns the staged [`Record`] if this slot holds a non-constant view.
+    #[inline]
+    pub(crate) fn staged(&self) -> Option<Record> {
+        let [tag, i, generation, a, b, c, d, e] = self.words;
+        (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+            .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    }
+
+    /// Decodes the [`View`] from the already-read words without re-reading the
+    /// descriptor slot.
+    #[inline]
+    pub(crate) fn view(&self) -> Option<View> {
+        let [tag, i, generation, ..] = self.words;
+        if tag != VIEW_TAG {
+            return None;
+        }
+        view_at(i, generation)
+    }
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    SlotRecord::read(handle).staged()
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1942,5 +1985,54 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod slot_record_tests {
+    use super::*;
+
+    #[test]
+    fn slot_record_decodes_constant_and_skips_staged() {
+        let mut slot = [0u32; 8];
+        let addr = 0x0000_0012_3456_7800u64;
+        let size = 512u32;
+        let [i, generation] = constant_words(addr, size).expect("valid aligned CBV");
+        slot[0] = VIEW_TAG;
+        slot[1] = i;
+        slot[2] = generation;
+        slot[3..8].copy_from_slice(&[1, 2, 3, 4, 5]);
+
+        let rec = SlotRecord { words: slot };
+        assert!(rec.staged().is_none(), "constant views must not be returned as staged records");
+        match rec.view() {
+            Some(View::Constant(got_addr, got_size)) => {
+                assert_eq!(got_addr, addr);
+                assert_eq!(got_size, size);
+            }
+            other => panic!("expected View::Constant, got {other:?}"),
+        }
+        let raw = rec.raw_u64x4();
+        let expected: [u64; 4] = [
+            u64::from(slot[0]) | u64::from(slot[1]) << 32,
+            u64::from(slot[2]) | u64::from(slot[3]) << 32,
+            u64::from(slot[4]) | u64::from(slot[5]) << 32,
+            u64::from(slot[6]) | u64::from(slot[7]) << 32,
+        ];
+        assert_eq!(raw, expected);
+    }
+
+    #[test]
+    fn slot_record_rejects_untagged_and_exposes_non_constant_staged() {
+        let empty = SlotRecord { words: [0; 8] };
+        assert!(empty.staged().is_none());
+        assert!(empty.view().is_none());
+
+        let carried = [11u32, 22, 33, 44, 55];
+        let rec = SlotRecord { words: [VIEW_TAG, 7, 3, carried[0], carried[1], carried[2], carried[3], carried[4]] };
+        let staged = rec.staged().expect("non-constant tagged record must decode as staged");
+        assert_eq!(staged.i, 7);
+        assert_eq!(staged.generation, 3);
+        assert_eq!(staged.carried, carried);
     }
 }

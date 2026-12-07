@@ -483,6 +483,12 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Single dynamic slots made for fed-heap byte views (`State::view_entry`),
+    /// keyed by `(heap_key, i, generation)` with the `list.refresh_key()` at
+    /// which the fed heap was last refreshed for that slot. Reused across draws
+    /// in the same command list to avoid redundant `CreateShaderResourceView`
+    /// calls; cleared alongside `list_views` on `own_back` and `clear`.
+    byte_views: crate::host::FastMap<(usize, u32, u32), (u32, (u64, u64))>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -778,12 +784,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +800,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -859,6 +869,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2318,6 +2329,7 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -2388,6 +2400,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -5190,13 +5203,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5220,6 +5237,7 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
+    #[allow(clippy::type_complexity)]
     fn stage_lists(
         &mut self,
         list: &HostList,
@@ -5227,7 +5245,13 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5342,15 +5366,19 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            if !built.bytes.is_empty() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5370,26 +5398,28 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
                 if !twins.is_empty() {
+                    kinds.clear();
+                    kinds.extend(
+                        twins
+                            .iter()
+                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
+                    );
                     crate::halves::add(crate::halves::N::Fresh, 1);
-                }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
-                    let Some(kind) = kind else {
-                        continue;
-                    };
-                    let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
-                    if let Some(w) = words.get_mut(start + *k as usize) {
-                        *w = word;
+                    for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
+                        let Some(kind) = kind else {
+                            continue;
+                        };
+                        let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                        if let Some(w) = words.get_mut(start + *k as usize) {
+                            *w = word;
+                        }
                     }
                 }
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -5588,8 +5618,17 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let in_title = title(k);
+                let mut slot_rec: Option<crate::descriptor::SlotRecord> = None;
+                let mut record = if from_before {
+                    // Fast path for carried entries: compare raw 32 bytes first
+                    // without paying a stripe seqlock fence when unchanged.
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    in_title.map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                } else {
+                    slot_rec = in_title.map(|_| crate::descriptor::SlotRecord::read(handle(k)));
+                    slot_rec.map(|s| s.raw_u64x4())
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -5606,7 +5645,7 @@ impl State {
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
-                        self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        self.carry_checked(list, in_title, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
                         built.entries[i] = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -5627,13 +5666,18 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                if slot_rec.is_none() && in_title.is_some() {
+                    let s = crate::descriptor::SlotRecord::read(handle(k));
+                    record = Some(s.raw_u64x4());
+                    slot_rec = Some(s);
+                }
+                let entry = match slot_rec.as_ref().and_then(|s| bytes_word_from(list, host, s)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, in_title, host, heap_key, staged_here, slot_rec, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -5679,8 +5723,10 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let in_title = title(k);
+                let slot_rec = in_title.map(|_| crate::descriptor::SlotRecord::read(handle(k)));
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, in_title, host, heap_key, staged_here, slot_rec, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5790,7 +5836,8 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            let slot_rec = title.map(|_| crate::descriptor::SlotRecord::read(handle));
+            self.list_entry(list, title, host, heap_key, staged_here, slot_rec, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -5844,7 +5891,8 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot_rec = crate::descriptor::SlotRecord::read(handle);
+        if let Some(r) = slot_rec.staged()
             && let Some(q) = stage::quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
@@ -5869,7 +5917,7 @@ impl State {
                 };
             }
         }
-        match crate::descriptor::view(handle) {
+        match slot_rec.view() {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
@@ -5976,7 +6024,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
+        slot_rec: Option<crate::descriptor::SlotRecord>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6004,11 +6052,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
-        if title.is_none() {
+        let Some(slot_rec) = slot_rec.filter(|_| title.is_some()) else {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
-        }
-        let record = crate::descriptor::staged_record(handle);
+        };
+        let record = slot_rec.staged();
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6110,7 +6158,7 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = slot_rec.view();
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -6208,7 +6256,29 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let slot_rec = crate::descriptor::SlotRecord::read(handle);
+        let fed_bytes = slot_rec.staged().and_then(|r| {
+            let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+            Some(((heap_key, r.i, r.generation), at, len))
+        });
+        if let Some((key, at, len)) = fed_bytes
+            && let Some(&mut (index, ref mut rk)) = self.byte_views.get_mut(&key)
+        {
+            let cur_rk = list.refresh_key();
+            if kind == ResourceType::Uav {
+                if let Some(view) = slot_rec.view() {
+                    readable(list, kind, &view, None);
+                }
+                *rk = cur_rk;
+            } else if *rk != cur_rk {
+                if let Some(copy) = crate::heapfeed::copy_holding(at, u64::from(len)) {
+                    copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+                }
+                *rk = cur_rk;
+            }
+            return Some(index);
+        }
+        let Some(view) = slot_rec.view() else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
@@ -6217,6 +6287,9 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        if let Some((key, _, _)) = fed_bytes {
+            self.byte_views.insert(key, (index, list.refresh_key()));
+        }
         Some(index)
     }
 
@@ -7161,12 +7234,15 @@ fn half_twins(
         // (An entry past the heap's end has no record: the list names the null slot.)
         let view = if heap.index(handle).is_none() {
             None
-        } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, live)
-        {
-            Some(taken.view().clone())
         } else {
-            crate::descriptor::view(handle)
+            let slot_rec = crate::descriptor::SlotRecord::read(handle);
+            if let Some(r) = slot_rec.staged()
+                && let Some(taken) = crate::descriptor::stage::find(&r, live)
+            {
+                Some(taken.view().clone())
+            } else {
+                slot_rec.view()
+            }
         };
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
@@ -7197,8 +7273,14 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
+    let slot_rec = crate::descriptor::SlotRecord::read(handle);
+    bytes_word_from(list, host, &slot_rec)
+}
+
+fn bytes_word_from(list: &HostList, host: &crate::descriptor::host::HostHeap, slot_rec: &crate::descriptor::SlotRecord) -> Option<u32> {
+    let r = slot_rec.staged()?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
