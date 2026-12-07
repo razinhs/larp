@@ -13139,12 +13139,36 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
+    #[allow(dead_code)]
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Batched [`Self::stated`]: notes all barriers from a single `title_groups`
+    /// call while acquiring each host list mutex once.
+    pub(crate) fn stated_many<'a>(
+        &self,
+        items: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+    ) {
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, _, _, written) in items.clone() {
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= written;
+            }
+        }
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, sub, layout, _) in items {
+                entries.push((copy.clone(), sub, layout));
+            }
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -14278,6 +14302,22 @@ impl HostList {
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+    }
+
+    /// Keeps two related COM objects (`pso`, `root`) under a single `deferred` lock,
+    /// skipping COM `cast` whenever the raw pointer is already retained.
+    pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(first.as_raw() as usize)
+            && let Ok(obj) = first.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
+        }
+        if deferred.kept_ids.insert(second.as_raw() as usize)
+            && let Ok(obj) = second.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
         }
     }
 

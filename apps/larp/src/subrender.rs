@@ -109,16 +109,59 @@ impl Live {
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+const TRACK_TLS_SLOTS: usize = 512;
+const SHADOW_TLS_SLOTS: usize = 64;
+
+thread_local! {
+    static TRACK_TLS: std::cell::RefCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SLOTS]> =
+        const { std::cell::RefCell::new([(0, std::ptr::null()); TRACK_TLS_SLOTS]) };
+    static SHADOW_TLS: std::cell::RefCell<[((usize, usize, usize), usize); SHADOW_TLS_SLOTS]> =
+        const { std::cell::RefCell::new([((0, 0, 0), 0); SHADOW_TLS_SLOTS]) };
+}
+
+#[inline]
+fn track_slot(entry: usize) -> usize {
+    ((entry >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) & (TRACK_TLS_SLOTS - 1)
+}
+
+#[inline]
+fn shadow_slot(key: (usize, usize, usize)) -> usize {
+    let mixed = key
+        .0
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ key.1.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ key.2.wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((mixed >> 16) ^ mixed) & (SHADOW_TLS_SLOTS - 1)
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
+    let idx = track_slot(entry);
+    if let Some(cells) = TRACK_TLS.with_borrow(|cache| {
+        let (cached_entry, ptr) = cache[idx];
+        (cached_entry == entry && !ptr.is_null()).then_some(ptr)
+    }) {
+        // SAFETY: `TRACK` stores leaked `'static` arrays that are never removed or relocated.
+        return unsafe { &(*cells)[at] };
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    let ptr: *const [std::sync::atomic::AtomicU64; 6] = {
+        let guard = TRACK.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cells) = guard.as_ref().and_then(|map| map.get(&entry)) {
+            std::ptr::from_ref(*cells)
+        } else {
+            drop(guard);
+            let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+            let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+            std::ptr::from_ref(cells)
+        }
+    };
+    TRACK_TLS.with_borrow_mut(|cache| {
+        cache[idx] = (entry, ptr);
+    });
+    // SAFETY: `ptr` points to a leaked `'static` array just retrieved from `TRACK`.
+    unsafe { &(*ptr)[at] }
 }
 
 /// After the title cleared a record it just allocated (`entry`).
@@ -147,11 +190,29 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let tls_idx = shadow_slot(key);
+    let view = SHADOW_TLS
+        .with_borrow(|cache| {
+            let (cached_key, ptr) = cache[tls_idx];
+            (cached_key == key && ptr != 0).then_some(ptr)
+        })
+        .unwrap_or_else(|| {
+            let known = SHADOW_VIEWS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|map| map.get(&key).copied());
+            let ptr = known.unwrap_or_else(|| {
+                let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+                *map.get_or_insert_with(Default::default)
+                    .entry(key)
+                    .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+            });
+            SHADOW_TLS.with_borrow_mut(|cache| {
+                cache[tls_idx] = (key, ptr);
+            });
+            ptr
+        });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -794,4 +855,23 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_cell_tls_cache_returns_same_pointer_and_observes_zeroing() {
+        let dummy_entry = 0x1234_5670usize;
+        let p1 = track_cell(dummy_entry, BUILT, 0);
+        let p2 = track_cell(dummy_entry, BUILT, 0);
+        assert_eq!(p1, p2);
+        // SAFETY: `track_cell` returns a pointer to a leaked static `AtomicU64` slot.
+        unsafe { (*p1).store(99, Ordering::Relaxed) };
+        track_made(dummy_entry, 0);
+        let p3 = track_cell(dummy_entry, BUILT, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*p3).load(Ordering::Relaxed) }, 0);
+    }
 }
