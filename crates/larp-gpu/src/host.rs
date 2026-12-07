@@ -4555,6 +4555,182 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
     )
 }
 
+/// [`SCATTER_COPY_HLSL`]'s root signature: 2 constants (`job_base`,
+/// `job_count`), the `jobs` SRV (`t0`), the `src_buf` SRV (`t1`), and the
+/// `dst_buf` UAV (`u0`).
+fn scatter_copy_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature_from_params(
+        device,
+        &[
+            root_param_constants(0, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )
+}
+
+/// Chunk size (in 32-bit dwords = 4 KiB) for splitting large scatter copies so
+/// every group of 64 threads copies up to 4 KiB across all CUs.
+const SCATTER_CHUNK_DW: u32 = 1024;
+
+/// GPU scatter-copy compute shader (`LARP_SCATTER_COPY=1`): copies an array of
+/// 4-byte-aligned `(src_dw, dst_dw, len_dw)` spans from an upload staging
+/// buffer (`t1`) into the fed graphics heap card buffer (`u0`) in one
+/// `Dispatch` per source buffer instead of thousands of individual
+/// `CopyBufferRegion` calls. Uses `StructuredBuffer<uint>` /
+/// `RWStructuredBuffer<uint>` (4-byte stride) for full compatibility with
+/// native `d3dcompiler_47` and Wine's compiler.
+const SCATTER_COPY_HLSL: &str = r#"
+cbuffer Params : register(b0) {
+    uint job_base;
+    uint job_count;
+};
+StructuredBuffer<uint> jobs : register(t0);
+StructuredBuffer<uint> src_buf : register(t1);
+RWStructuredBuffer<uint> dst_buf : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint t : SV_GroupIndex) {
+    if (gid.x >= job_count) return;
+    uint base = (job_base + gid.x) * 4u;
+    uint src_dw = jobs[base];
+    uint dst_dw = jobs[base + 1u];
+    uint len_dw = jobs[base + 2u];
+    uint i = t;
+    [loop]
+    for (; i + 192u < len_dw; i += 256u) {
+        uint v0 = src_buf[src_dw + i];
+        uint v1 = src_buf[src_dw + i + 64u];
+        uint v2 = src_buf[src_dw + i + 128u];
+        uint v3 = src_buf[src_dw + i + 192u];
+        dst_buf[dst_dw + i] = v0;
+        dst_buf[dst_dw + i + 64u] = v1;
+        dst_buf[dst_dw + i + 128u] = v2;
+        dst_buf[dst_dw + i + 192u] = v3;
+    }
+    [loop]
+    for (; i < len_dw; i += 64u) {
+        dst_buf[dst_dw + i] = src_buf[src_dw + i];
+    }
+}
+"#;
+
+/// One 16-byte job entry consumed by [`SCATTER_COPY_HLSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScatterJob {
+    src_dw: u32,
+    dst_dw: u32,
+    len_dw: u32,
+    _pad: u32,
+}
+
+/// Splits a single byte copy `(src_offset, dst_at, len)` into one or more
+/// `SCATTER_CHUNK_DW`-sized [`ScatterJob`]s when 4-byte aligned and within the
+/// 32-bit dword-indexable range (`<= u32::MAX` bytes). Returns `false` if the
+/// caller must fall back to `CopyBufferRegion`.
+fn push_scatter_jobs(src_offset: u64, dst_at: u64, len: u64, out: &mut Vec<ScatterJob>) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if (src_offset | dst_at | len) & 3 != 0 {
+        return false;
+    }
+    let (Some(src_end), Some(dst_end)) = (src_offset.checked_add(len), dst_at.checked_add(len)) else {
+        return false;
+    };
+    if src_end > u64::from(u32::MAX) || dst_end > u64::from(u32::MAX) {
+        return false;
+    }
+    let mut src_dw = (src_offset >> 2) as u32;
+    let mut dst_dw = (dst_at >> 2) as u32;
+    let mut rem_dw = (len >> 2) as u32;
+    while rem_dw > 0 {
+        let take = rem_dw.min(SCATTER_CHUNK_DW);
+        out.push(ScatterJob { src_dw, dst_dw, len_dw: take, _pad: 0 });
+        src_dw += take;
+        dst_dw += take;
+        rem_dw -= take;
+    }
+    true
+}
+
+struct ScatterJobArena {
+    _buffer: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+    cap: usize,
+    used: usize,
+    sent_in: u64,
+}
+
+// SAFETY: `ScatterCopyWork` is only accessed behind `SCATTER_WORK`'s mutex
+// under `Host::submitted`; D3D12 resources are free-threaded.
+unsafe impl Send for ScatterJobArena {}
+
+struct ScatterCopyWork {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    arenas: Vec<ScatterJobArena>,
+    current: usize,
+    jobs_scratch: Vec<ScatterJob>,
+}
+
+// SAFETY: accessed exclusively behind `SCATTER_WORK`'s mutex.
+unsafe impl Send for ScatterCopyWork {}
+
+static SCATTER_WORK: Mutex<Option<ScatterCopyWork>> = Mutex::new(None);
+
+impl ScatterCopyWork {
+    /// Allocates space for `count` [`ScatterJob`]s in a mapped arena, reusing
+    /// arenas whose `sent_in <= finished()`.
+    fn alloc_jobs(&mut self, host: &Host, number: u64, count: usize) -> Option<(u64, *mut ScatterJob)> {
+        let bytes = count.checked_mul(size_of::<ScatterJob>())?.next_multiple_of(256);
+        if let Some(a) = self.arenas.get_mut(self.current)
+            && a.used + bytes <= a.cap
+        {
+            let off = a.used;
+            a.used += bytes;
+            a.sent_in = number;
+            // SAFETY: `off + bytes <= a.cap`, 16-byte aligned.
+            return Some((a.gpu + off as u64, unsafe { a.data.add(off).cast::<ScatterJob>() }));
+        }
+        let done = finished();
+        if let Some(idx) = self.arenas.iter().position(|a| a.sent_in <= done && bytes <= a.cap) {
+            self.current = idx;
+            let a = &mut self.arenas[idx];
+            a.used = bytes;
+            a.sent_in = number;
+            return Some((a.gpu, a.data.cast::<ScatterJob>()));
+        }
+        let cap = bytes.max(4 << 20);
+        let (buffer, data) = host
+            .card_mapped_buffer(Pool::Bind, cap as u64)
+            .or_else(|| host.upload_buffer(Pool::Bind, cap as u64))?;
+        name(&buffer, || "scatter-copy job table".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        self.arenas.push(ScatterJobArena {
+            _buffer: buffer,
+            data,
+            gpu,
+            cap,
+            used: bytes,
+            sent_in: number,
+        });
+        self.current = self.arenas.len() - 1;
+        Some((gpu, data.cast::<ScatterJob>()))
+    }
+}
+
+/// Whether fed-heap + small buffer uploads use the GPU scatter-copy compute
+/// path on `GRAPHICS` (`LARP_SCATTER_COPY=1`, opt-in, default off).
+fn scatter_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SCATTER_COPY"))
+}
+
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, a group of 64 threads per 64 KiB piece (cut at
 /// multiples of 64 KiB of title memory, as `Shadow::card_piece` cuts
@@ -8305,7 +8481,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, queue: usize, coalesce: Option<&mut PreludeSends>) {
+    fn small_and_heap_send(&self, number: u64, queue: usize, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8332,14 +8508,21 @@ impl Host {
             let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
                 && self.copy_sent.load(Ordering::Acquire)
                     <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
-            let can_inline = queue == crate::queues::GRAPHICS
+            let non_heap_count = pieces.len() + up.len();
+            let can_scatter = queue == crate::queues::GRAPHICS
+                && scatter_copy_on()
+                && copy_queue_idle
+                && non_heap_count <= 256
+                && self.scatter_ready();
+            let can_inline = !can_scatter
+                && queue == crate::queues::GRAPHICS
                 && inline_small_copies(self)
                 && total_bytes <= INLINE_COPY_MAX_BYTES
                 && copy_queue_idle;
 
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                if !can_inline {
+                if !can_inline && !can_scatter {
                     self.copies_behind_tiles();
                 }
             }
@@ -8376,9 +8559,16 @@ impl Host {
                     });
                 }
             }
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
-                if !pieces.is_empty() && can_inline {
-                    // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
+            let sent_on_graphics = if can_scatter {
+                self.copy_send_scatter_graphics(number, &copies, non_heap_count, coalesce.as_deref_mut())
+            } else if can_inline {
+                self.copy_send_inline_graphics(number, &copies)
+            } else {
+                false
+            };
+            if !sent_on_graphics {
+                if !pieces.is_empty() && (can_inline || can_scatter) {
+                    // Fallback if graphics list creation failed: ensure copy_queue orders after sparse::send.
                     self.copies_behind_tiles();
                 }
                 self.copy_send_refs(number, &copies);
@@ -8666,6 +8856,345 @@ impl Host {
             fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        record_copy_stats(local, 0);
+        true
+    }
+
+    /// Initializes [`SCATTER_WORK`] (compute PSO + root signature + job ring)
+    /// once on first use when `LARP_SCATTER_COPY=1`.
+    fn scatter_ready(&self) -> bool {
+        static READY: OnceLock<bool> = OnceLock::new();
+        *READY.get_or_init(|| match self.make_scatter_work() {
+            Ok(work) => {
+                *SCATTER_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                tracing::info!("perf: GPU scatter-copy compute uploads enabled (LARP_SCATTER_COPY=1)");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "scatter-copy compute shader could not be created; falling back to copy queue");
+                false
+            }
+        })
+    }
+
+    fn make_scatter_work(&self) -> windows::core::Result<ScatterCopyWork> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: source & names live through D3DCompile.
+        let compiled = unsafe {
+            D3DCompile(
+                SCATTER_COPY_HLSL.as_ptr().cast(),
+                SCATTER_COPY_HLSL.len(),
+                windows::core::s!("scatter copy"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = compiled {
+            if let Some(errors) = errors {
+                let text = unsafe {
+                    std::slice::from_raw_parts(
+                        errors.GetBufferPointer().cast::<u8>(),
+                        errors.GetBufferSize(),
+                    )
+                };
+                tracing::warn!("scatter copy: shader did not compile: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let root = scatter_copy_root_signature(&self.device)?;
+        // SAFETY: valid compiled bytecode & root signature.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            })?;
+            Ok(ScatterCopyWork {
+                root,
+                pso,
+                arenas: Vec::new(),
+                current: 0,
+                jobs_scratch: Vec::with_capacity(2048),
+            })
+        }
+    }
+
+    /// Executes `copies` directly on `GRAPHICS` (coalesced into `PreludeSends`
+    /// when available): small non-heap copies (`pieces`, `objects`, `taken` in
+    /// `copies[..non_heap_count]`) use `CopyBufferRegion`, while the thousands
+    /// of fed-heap copies (`copies[non_heap_count..]`, all targeting the
+    /// `ALLOW_UNORDERED_ACCESS` fed heap card buffer) execute in a few
+    /// `Dispatch`es of [`SCATTER_COPY_HLSL`], eliminating cross-queue SDMA
+    /// waits (`WAIT_COPY`) and avoiding per-copy `CopyBufferRegion` CPU bloat.
+    fn copy_send_scatter_graphics(
+        &self,
+        number: u64,
+        copies: &[CopyRef<'_>],
+        non_heap_count: usize,
+        coalesce: Option<&mut PreludeSends>,
+    ) -> bool {
+        if copies.is_empty() {
+            return true;
+        }
+        let (non_heap, heap_copies) = copies.split_at(non_heap_count);
+        let opt = crate::perf_flags::opt_copy_batch();
+
+        // Prepare non-heap runs (~14 copies/sub).
+        let nh_info = |i: usize| {
+            let c = &non_heap[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut nh_runs = if non_heap.is_empty() {
+            None
+        } else {
+            let r = copy_stream::prepare(non_heap.len(), nh_info, || copy_runs(non_heap));
+            (r.len() > 0).then_some(r)
+        };
+
+        // Prepare fed-heap runs (all targeting the single `fed.buffer` UAV).
+        let h_info = |i: usize| {
+            let c = &heap_copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut h_runs = if heap_copies.is_empty() {
+            None
+        } else {
+            let r = copy_stream::prepare(heap_copies.len(), h_info, || copy_runs(heap_copies));
+            (r.len() > 0).then_some(r)
+        };
+
+        if nh_runs.is_none() && h_runs.is_none() {
+            return true;
+        }
+
+        let Some((lease, list)) = self.small_list() else {
+            return false;
+        };
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            keep_small(number, (lease, list), Vec::new());
+            return false;
+        };
+
+        // Build per-run scatter job groups under SCATTER_WORK lock.
+        struct DispatchGroup {
+            src_gpu: u64,
+            job_base: u32,
+            job_count: u32,
+        }
+        struct HeapRunPlan {
+            groups: Vec<DispatchGroup>,
+            fallback: Vec<(usize, u64)>,
+        }
+
+        let mut work_guard = SCATTER_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = work_guard.as_mut() else {
+            drop(work_guard);
+            keep_small(number, (lease, list), Vec::new());
+            return false;
+        };
+        work.jobs_scratch.clear();
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        let mut heap_plans: Vec<HeapRunPlan> = Vec::new();
+        let mut dst_gpu = 0u64;
+
+        if let Some(ref mut runs) = h_runs {
+            // SAFETY: live fed-heap destination buffer.
+            dst_gpu = unsafe { heap_copies[0].to.GetGPUVirtualAddress() };
+            heap_plans.reserve(runs.len());
+            for r_idx in 0..runs.len() {
+                let mut groups: Vec<DispatchGroup> = Vec::new();
+                let mut fallback: Vec<(usize, u64)> = Vec::new();
+                let mut cur_src_raw = 0usize;
+                let mut cur_src_gpu = 0u64;
+                let mut cur_base = work.jobs_scratch.len() as u32;
+                runs.emit(r_idx, h_info, opt, |i, len| {
+                    let c = &heap_copies[i];
+                    local[2 * c.class as usize] += 1;
+                    local[2 * c.class as usize + 1] += len;
+                    let before_len = work.jobs_scratch.len();
+                    let src_raw = c.from.as_raw() as usize;
+                    if push_scatter_jobs(c.offset, c.at, len, &mut work.jobs_scratch) {
+                        let added = work.jobs_scratch.len() - before_len;
+                        if added == 0 {
+                            return;
+                        }
+                        if cur_src_raw != src_raw {
+                            let end_prev = before_len as u32;
+                            if end_prev > cur_base && cur_src_raw != 0 {
+                                groups.push(DispatchGroup {
+                                    src_gpu: cur_src_gpu,
+                                    job_base: cur_base,
+                                    job_count: end_prev - cur_base,
+                                });
+                            }
+                            cur_src_raw = src_raw;
+                            // SAFETY: live staging upload buffer.
+                            cur_src_gpu = unsafe { c.from.GetGPUVirtualAddress() };
+                            cur_base = before_len as u32;
+                        }
+                    } else {
+                        fallback.push((i, len));
+                    }
+                });
+                let end_all = work.jobs_scratch.len() as u32;
+                if end_all > cur_base && cur_src_raw != 0 {
+                    groups.push(DispatchGroup {
+                        src_gpu: cur_src_gpu,
+                        job_base: cur_base,
+                        job_count: end_all - cur_base,
+                    });
+                }
+                heap_plans.push(HeapRunPlan { groups, fallback });
+            }
+        }
+
+        let jobs_gpu = if !work.jobs_scratch.is_empty() {
+            let Some((gpu, dst_ptr)) = work.alloc_jobs(self, number, work.jobs_scratch.len()) else {
+                drop(work_guard);
+                keep_small(number, (lease, list), Vec::new());
+                return false;
+            };
+            // SAFETY: `dst_ptr` has capacity for `jobs_scratch.len()` ScatterJobs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(work.jobs_scratch.as_ptr(), dst_ptr, work.jobs_scratch.len());
+            }
+            gpu
+        } else {
+            0
+        };
+
+        let root = work.root.clone();
+        let pso = work.pso.clone();
+        drop(work_guard);
+
+        let ahead = coalesce.is_none();
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        crate::cardzones::layer(&list, ahead, "layer: scatter-copy uploads");
+
+        let copy_between = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        };
+        let copy_between_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_between },
+        };
+        let scatter_between = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+        };
+        let scatter_between_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &scatter_between },
+        };
+        let final_barrier = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let final_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &final_barrier },
+        };
+
+        // SAFETY: `list` is open on a DIRECT allocator; all source/dest buffers
+        // and job arenas remain alive until `number` finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                // Part A: small non-heap copies (`pieces`, `objects`, `taken`).
+                if let Some(ref mut runs) = nh_runs {
+                    for r_idx in 0..runs.len() {
+                        if r_idx > 0 {
+                            list7.Barrier(&[copy_between_group]);
+                        }
+                        runs.emit(r_idx, nh_info, opt, |i, len| {
+                            let c = &non_heap[i];
+                            list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                            local[2 * c.class as usize] += 1;
+                            local[2 * c.class as usize + 1] += len;
+                        });
+                    }
+                }
+                // Part B: fed graphics heap scatter copies (compute UAV).
+                if !heap_plans.is_empty() {
+                    if jobs_gpu != 0 {
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        list.SetComputeRootShaderResourceView(1, jobs_gpu);
+                        list.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                    }
+                    for (r_idx, plan) in heap_plans.iter().enumerate() {
+                        if r_idx > 0 {
+                            list7.Barrier(&[scatter_between_group]);
+                        }
+                        for g in &plan.groups {
+                            list.SetComputeRootShaderResourceView(2, g.src_gpu);
+                            let mut base = g.job_base;
+                            let mut rem = g.job_count;
+                            while rem > 0 {
+                                let batch = rem.min(65_535);
+                                let params = [base, batch];
+                                list.SetComputeRoot32BitConstants(0, 2, params.as_ptr().cast(), 0);
+                                list.Dispatch(batch, 1, 1);
+                                base += batch;
+                                rem -= batch;
+                            }
+                        }
+                        if !plan.fallback.is_empty() {
+                            if !plan.groups.is_empty() {
+                                list7.Barrier(&[scatter_between_group]);
+                            }
+                            for &(i, len) in &plan.fallback {
+                                let c = &heap_copies[i];
+                                list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                            }
+                        }
+                    }
+                }
+                // Part C: synchronize all copy & scatter-UAV writes for
+                // subsequent title lists in the same coalesced batch.
+                list7.Barrier(&[final_group]);
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                if let Some(batch) = coalesce {
+                    batch.push(list.cast()?);
+                } else {
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                }
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("scatter-copy uploads could not be sent on the graphics queue ({e})"));
+        }
+        if ahead {
+            self.card_sent(crate::queues::GRAPHICS);
+        } else {
+            crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+        }
         keep_small(number, (lease, list), Vec::new());
         record_copy_stats(local, 0);
         true
@@ -11186,7 +11715,7 @@ impl Host {
         self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        self.object_send(number);
+        self.object_send(number, None);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -20016,5 +20545,47 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+}
+#[cfg(test)]
+mod scatter_copy_tests {
+    use super::{SCATTER_CHUNK_DW, ScatterJob, push_scatter_jobs};
+
+    #[test]
+    fn push_scatter_jobs_splits_large_aligned_copy_and_preserves_offsets() {
+        let mut out = Vec::new();
+        let chunk_bytes = u64::from(SCATTER_CHUNK_DW) * 4;
+        let len = chunk_bytes * 2 + 12;
+        assert!(push_scatter_jobs(64, 1024, len, &mut out));
+        assert_eq!(
+            out,
+            [
+                ScatterJob { src_dw: 16, dst_dw: 256, len_dw: SCATTER_CHUNK_DW, _pad: 0 },
+                ScatterJob {
+                    src_dw: 16 + SCATTER_CHUNK_DW,
+                    dst_dw: 256 + SCATTER_CHUNK_DW,
+                    len_dw: SCATTER_CHUNK_DW,
+                    _pad: 0,
+                },
+                ScatterJob {
+                    src_dw: 16 + 2 * SCATTER_CHUNK_DW,
+                    dst_dw: 256 + 2 * SCATTER_CHUNK_DW,
+                    len_dw: 3,
+                    _pad: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn push_scatter_jobs_rejects_unaligned_or_over_4gib() {
+        let mut out = Vec::new();
+        assert!(!push_scatter_jobs(2, 0, 16, &mut out));
+        assert!(!push_scatter_jobs(0, 6, 16, &mut out));
+        assert!(!push_scatter_jobs(0, 0, 14, &mut out));
+        assert!(!push_scatter_jobs(0, u64::from(u32::MAX) - 3, 8, &mut out));
+        assert!(out.is_empty());
+        assert!(push_scatter_jobs(16, 32, 0, &mut out));
+        assert!(out.is_empty());
     }
 }

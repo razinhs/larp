@@ -223,13 +223,23 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+fn rebar_staging_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_STAGING_REBAR"))
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = if !self.own && rebar_staging_on() {
+            host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::Upload, bytes))
+        } else {
+            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+        }?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
