@@ -535,12 +535,22 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+static OPS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = queued.len();
+    queued.extend(ops);
+    if queued.len() > before {
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
+    if !OPS_NONEMPTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Vec::new();
+    }
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -1338,7 +1348,11 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    // Reuse per-slice scratch vectors for the whole read.
+    let mut these = Vec::new();
+    let mut detile_parts = Vec::new();
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
@@ -1351,12 +1365,12 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        these.clear();
+        these.extend(parts.iter().filter(|p| p.1 == slice));
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
@@ -1385,6 +1399,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Pre-create the host D3D12 placed texture on this background
+        // streaming/detile thread (unlocked) so `Host::mips_send` on the GPU
+        // submit thread never stalls on `CreatePlacedResource` / `CreateHeap`.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -1533,6 +1551,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1811,7 +1832,21 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame {
+        return;
+    }
+    // Non-blocking try_lock: if a background texture-streaming thread holds
+    // `MIPS`, defer the once-per-frame trim to the next submission instead of
+    // stalling the GPU submit thread for several milliseconds.
+    let Ok(mut guard) = MIPS.try_lock() else {
+        return;
+    };
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+    }
+    LAST_TRIM_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2016,6 +2051,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if !queued.is_empty() {
+                OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         handle
     });

@@ -56,15 +56,68 @@ std::arch::global_asm!(
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
+    "shr rcx, 3",
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
     "rep movsb",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_avx2",
+    ".def larp_read_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2",
+    "larp_read_in_place_avx2:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "shr rcx, 5",
+    "jz 2f",
+    ".globl larp_read_in_place_avx2_at",
+    "larp_read_in_place_avx2_at:",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "dec rcx",
+    "jnz 1b",
+    "vzeroupper",
+    "2:",
+    "mov rcx, r8",
+    "and rcx, 31",
+    "shr rcx, 3",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
+    "rep movsb",
+    ".globl larp_read_in_place_avx2_end",
+    "larp_read_in_place_avx2_end:",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_read_in_place_avx2_fault",
+    "larp_read_in_place_avx2_fault:",
+    "vzeroupper",
     "mov eax, 1",
     "pop rsi",
     "pop rdi",
@@ -77,9 +130,27 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
+    static larp_read_in_place_avx2_at: u8;
+    static larp_read_in_place_avx2_end: u8;
+    static larp_read_in_place_avx2_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let avx2 = *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
+    if avx2 && len >= 64 {
+        unsafe { larp_read_in_place_avx2(dst, src, len) }
+    } else {
+        unsafe { larp_read_in_place(dst, src, len) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +169,20 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            let at = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
+            let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+            if rip >= at && rip < end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            if rip >= avx2_at && rip < avx2_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -276,7 +354,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { read_in_place(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +399,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +432,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });

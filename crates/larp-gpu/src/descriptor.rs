@@ -583,13 +583,25 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Uses 2 independent 64-bit lanes over
+/// paired u32 words to cut serial multiply latency ~4x vs word-by-word.
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h0 = u64::from(shape.0);
+    let mut h1 = K;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K);
+        h1 = (h1 ^ w1).wrapping_mul(K);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 29;
+        i += 2;
     }
+    let mut h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K);
+    h ^= h >> 29;
     h
 }
 
@@ -608,7 +620,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 11;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).

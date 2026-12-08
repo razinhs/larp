@@ -120,6 +120,9 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Persistent CPU write pointer into a `D3D12_HEAP_TYPE_GPU_UPLOAD` fed
+    /// heap (`0` when using the default staging + copy-queue path).
+    pub(crate) fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1986,6 +1989,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2101,7 +2105,24 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_REBAR_FED_HEAP`: back the fed graphics heap in ReBAR
+        // `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and write directly on the CPU,
+        // eliminating staging allocations and copy-queue submits for heapfeed.
+        // Enabled by default when the adapter supports `GPUUploadHeapSupported`
+        // (falls back to `DEFAULT` automatically); set `LARP_REBAR_FED_HEAP=0` to disable.
+        let rebar = !matches!(
+            std::env::var("LARP_REBAR_FED_HEAP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        );
+        let (buffer, heap, fed_mapped) = if rebar
+            && let Some((b, h, ptr)) = host.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (b, h, ptr as usize)
+        } else {
+            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (b, h, 0)
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2109,6 +2130,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }

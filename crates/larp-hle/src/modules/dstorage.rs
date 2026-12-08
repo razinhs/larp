@@ -372,6 +372,41 @@ struct BlockedWinner {
     bypasses: usize,
 }
 
+/// The most file bytes one merged read covers ([`Lanes::start_merged`]).
+const MERGE_MAX: u64 = 4 << 20;
+/// A gap between two reads of a file that one read still spans: reading a few unused bytes costs
+/// a SATA disk less than another request.
+const MERGE_GAP: u64 = 64 << 10;
+
+/// Whether `next` continues `last`: both read the same file, `next` starting at most
+/// [`MERGE_GAP`] past where `last` ends.
+fn continues(last: &Request, next: &Request) -> bool {
+    let from_file = |r: &Request| r.options & MEMORY_SOURCE == 0 && r.options & PAGE_DESTINATION == 0;
+    let end = last.offset + u64::from(last.source_size);
+    from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
+}
+
+/// `LARP_DSTORAGE_MERGE=0`: every request reads the disk on its own, as before.
+fn merges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_MERGE").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: contiguous reads of a file merged into one disk read (LARP_DSTORAGE_MERGE)");
+        on
+    })
+}
+
+/// Reads one merged disk read served, and the requests in them.
+static MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Disk reads issued for file requests, merged ones included.
+static FILE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The bytes of the merged read this worker is serving: the file object, where they start
+    /// in it, and the bytes ([`run_merged`], [`read_from`]).
+    static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     destinations: destinations::Destinations,
@@ -568,39 +603,103 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut jobs) = lanes.start_merged() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        run_merged(scheduler, &mut jobs);
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+    }
+}
+
+/// A job ran: its status is written now, as when every read ran on its own. A merged run's
+/// statuses are not held back for the reads after it (with them held, the title saw its
+/// earlier reads complete later than before, and the GPU's copies of its memory went stale
+/// in 2 of 5 runs).
+fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
+}
+
+/// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
+/// the span they read comes off the disk in one read, which their own reads are then served from
+/// ([`read_from`]). A span that does not read leaves each to read on its own.
+fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
+    if jobs.len() > 1 {
+        let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
+        let start = first.offset;
+        let mut span = vec![0; (last.offset + u64::from(last.source_size) - start) as usize];
+        let probe = Request { offset: start, source_size: span.len() as u32, ..*first };
+        if read_from(&probe, &mut span).is_ok() {
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+            SPAN.set(Some((first.source as usize, start, span)));
+        }
+    }
+    for job in jobs.iter_mut() {
+        let result = run_one(scheduler, job);
+        finished(scheduler, job, result);
+    }
+    SPAN.set(None);
+    say_merges();
+}
+
+/// Runs one job's request into its destination.
+fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> {
+    stats::started(job.queued);
+    let result = execute(&job.request, job.into.as_ref());
+    // Release source staging budget before synchronous mip landing so another
+    // queued read can enter staging without waiting on GPU upload scheduling.
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let mut lanes = scheduler.lock();
+        lanes.release_staging(job);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
     }
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    if let Some(into) = job.into.take() {
+        larp_gpu::mips::landed(into, result.is_ok());
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    result.map(drop)
+}
+
+/// How often the merge counts are said, in seconds.
+const MERGE_REPORT_S: u64 = 60;
+
+/// Says the disk reads and what merging saved, at most every [`MERGE_REPORT_S`].
+fn say_merges() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < MERGE_REPORT_S) {
+        return;
+    }
+    let first = last.is_none();
+    *last = Some(now);
+    if first {
+        return;
+    }
+    let (merged, served, reads) =
+        (MERGED[0].load(Ordering::Relaxed), MERGED[1].load(Ordering::Relaxed), FILE_READS.load(Ordering::Relaxed));
+    tracing::info!(
+        disk_reads = reads,
+        served_by_merged_reads = served,
+        merged_disk_reads = merged,
+        "dstorage: disk reads since the start, the requests merged disk reads served, and those merged reads"
+    );
 }
 
 impl Lanes {
@@ -680,6 +779,42 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        self.take_front(id, class)
+    }
+
+    /// [`Self::start`], and behind it the reads of the same lane that continue it in the same
+    /// file ([`continues`]), up to [`MERGE_MAX`] bytes in all and while the staging buffer has
+    /// room: one read of the disk serves them all ([`run_merged`]). Each is still a job of its own.
+    fn start_merged(&mut self) -> Option<Vec<Job>> {
+        let first = self.start()?;
+        let (id, class) = (first.lane, self.lanes.get(&first.lane)?.class);
+        let mut jobs = vec![first];
+        if !merges() {
+            return Some(jobs);
+        }
+        loop {
+            let last = &jobs[jobs.len() - 1].request;
+            let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+                break;
+            };
+            if !continues(last, next) {
+                break;
+            }
+            let span = next.offset.saturating_add(u64::from(next.source_size)) - jobs[0].request.offset;
+            if span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+                break;
+            }
+            let Some(job) = self.take_front(id, class) else {
+                break;
+            };
+            jobs.push(job);
+        }
+        Some(jobs)
+    }
+
+    /// The first read of lane `id` (of class `class`), as a running job.
+    fn take_front(&mut self, id: u64, class: usize) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -1323,6 +1458,17 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    // A merged read's span holding these bytes ([`run_merged`]).
+    let from_span = SPAN.with_borrow(|span| {
+        let (file, start, bytes) = span.as_ref()?;
+        let at = request.offset.checked_sub(*start)? as usize;
+        let piece = bytes.get(at..at + out.len())?;
+        (*file == request.source as usize).then(|| out.copy_from_slice(piece))
+    });
+    if from_span.is_some() {
+        return Ok(());
+    }
+    FILE_READS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -1686,6 +1832,53 @@ mod queue_tests {
         lanes.finish(&now_fits, Ok(()));
     }
 
+    fn push_file_read(lanes: &mut Lanes, id: u64, file: usize, offset: u64, source_size: u32) {
+        let request = Request { source: file as *const c_void, offset, ..test_req(source_size, 0) };
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(request, None));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn start_merged_takes_the_run_of_reads_that_continue_each_other_and_stops_at_a_break() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        let k = 48 << 10;
+        // Three reads one after another in file 0x1000, one 64 KiB on (still merged), then one of
+        // another file, then one back at the start of the first.
+        push_file_read(&mut lanes, 1, 0x1000, 0, k);
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(k), k);
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(2 * k) + (64 << 10), k);
+        push_file_read(&mut lanes, 1, 0x2000, u64::from(4 * k), k);
+        push_file_read(&mut lanes, 1, 0x1000, 0, k);
+        let merged = lanes.start_merged().expect("reads queued");
+        assert_eq!(merged.iter().map(|j| j.request.offset).collect::<Vec<_>>(), [0, u64::from(k), u64::from(2 * k) + (64 << 10)]);
+        // Each is a job of its own: each holds its own staging, and finishing them frees it all.
+        assert_eq!(lanes.staged, 3 * u64::from(k));
+        let other = lanes.start_merged().expect("the other file's read");
+        assert_eq!(other.len(), 1);
+        let back = lanes.start_merged().expect("the read back at the start");
+        assert_eq!(back.len(), 1);
+        for job in merged.iter().chain(&other).chain(&back) {
+            lanes.finish(job, Ok(()));
+        }
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
+    fn start_merged_stops_where_the_staging_buffer_is_full() {
+        // Room for two of three 1 MiB reads: the third waits.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        let m = 1 << 20;
+        for i in 0..3u64 {
+            push_file_read(&mut lanes, 1, 0x1000, i * u64::from(m), m);
+        }
+        lanes.staging = 2 * u64::from(m) + 1;
+        let merged = lanes.start_merged().expect("reads queued");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(lanes.staged, 2 * u64::from(m));
+    }
+
     #[test]
     fn start_prevents_hol_starvation_under_sustained_small_requests() {
         // 1. Sustained stream of small requests while a holding job keeps staging > 0.
@@ -1955,5 +2148,70 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// A stand-in file object: only its address is compared, never read through.
+    const FILE_A: usize = 0x1000;
+    const FILE_B: usize = 0x2000;
+    /// A read's size in these tests, as a typical texture run's source.
+    const READ_BYTES: u32 = 48 << 10;
+
+    fn file_read(file: usize, offset: u64, size: u32) -> Request {
+        Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: size,
+            source: file as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn a_read_that_starts_where_the_last_ends_in_the_same_file_continues_it() {
+        let last = file_read(FILE_A, 0, READ_BYTES);
+        let next = file_read(FILE_A, u64::from(READ_BYTES), READ_BYTES);
+        assert!(continues(&last, &next));
+    }
+
+    #[test]
+    fn a_read_after_a_gap_continues_only_within_the_merge_gap() {
+        let last = file_read(FILE_A, 0, READ_BYTES);
+        let end = u64::from(READ_BYTES);
+        assert!(continues(&last, &file_read(FILE_A, end + MERGE_GAP, READ_BYTES)));
+        assert!(!continues(&last, &file_read(FILE_A, end + MERGE_GAP + 1, READ_BYTES)));
+    }
+
+    #[test]
+    fn reads_of_another_file_or_earlier_bytes_or_memory_do_not_continue() {
+        let last = file_read(FILE_A, 1 << 20, READ_BYTES);
+        assert!(!continues(&last, &file_read(FILE_B, (1 << 20) + u64::from(READ_BYTES), READ_BYTES)));
+        assert!(!continues(&last, &file_read(FILE_A, 0, READ_BYTES)));
+        let mut from_memory = file_read(FILE_A, (1 << 20) + u64::from(READ_BYTES), READ_BYTES);
+        from_memory.options |= MEMORY_SOURCE;
+        assert!(!continues(&last, &from_memory));
+    }
+
+    #[test]
+    fn a_request_inside_a_merged_span_gets_exactly_its_own_bytes() {
+        // The span: 256 bytes of file A from offset 1000, byte i holding i.
+        let span_start = 1000;
+        let span: Vec<u8> = (0..=255).collect();
+        SPAN.set(Some((FILE_A, span_start, span)));
+        let request = file_read(FILE_A, span_start + 16, 8);
+        let mut out = [0u8; 8];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        let expected: Vec<u8> = (16..24).collect();
+        assert_eq!(out.as_slice(), expected.as_slice());
+        SPAN.set(None);
     }
 }
