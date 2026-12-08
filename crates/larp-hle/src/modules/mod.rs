@@ -61,6 +61,7 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         dstorage::module(),
         files::module(),
         lifecycle::module(),
+        lifecycle::message_module(),
         net::module(),
         placement::module(),
         waits::module(),
