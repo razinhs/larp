@@ -2214,6 +2214,44 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     first..new.len() - tail
 }
 #[cfg(test)]
+mod names_the_same_tests {
+    use super::{OWED, names_the_same};
+    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+
+    fn entry(k: u32, class: u32) -> u32 {
+        k | class << CLASS_SHIFT
+    }
+
+    #[test]
+    fn the_same_entries_with_a_record_each_carry() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
+        // (The list before keeps its entries' other bits: they are not the shape.)
+        let before =
+            [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
+        assert!(names_the_same(&now, &before, 4));
+        assert!(names_the_same(&[], &[], 0));
+    }
+
+    #[test]
+    fn another_index_class_or_length_does_not_carry() {
+        let now = [entry(0, SRV), entry(1, SRV)];
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
+    }
+
+    /// Issue 3844: seven entries and seven before them, with six records,
+    /// was built from the list before and wrote a seventh record.
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -2299,6 +2337,18 @@ macro_rules! once {
 /// buffer for a huge draw.
 fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
+}
+
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout, read now, names the same entries in the same order (each
+/// its index and class), and the list before holds a record for each. The
+/// last is the list's own invariant, and a list that breaks it is built
+/// whole: a build from it would read and write records it does not have.
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -5800,11 +5850,22 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            if from_before
+                && built.entries.len() == built.before.len()
+                && built.records.len() != built.entries.len()
+            {
+                // (Issue 3844: such a build wrote a record past the end.)
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    count,
+                    "descriptor tables: the list before holds no record for some entry; built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
