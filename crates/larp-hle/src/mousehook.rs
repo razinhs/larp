@@ -221,12 +221,15 @@ const EVEN_BEHIND: f64 = 0.75;
 /// ask whatever the pump does, about 3 ms later than before. An ask that falls in the middle
 /// of a pump sees neither that pump's date nor its motion.
 ///
-/// Without a pump to date it by (`PeekMessageA` is not how the title pumps, the switch is off,
-/// or no pump came for [`LIVE_US`]) the motion is handed out whole, as before.
+/// Without a pump to date it by the motion is handed out whole, as before: `PeekMessageA` is
+/// not how the title pumps, the switch is off, no pump came for [`LIVE_US`], or motion that was
+/// already waiting at one ask has still not been dated at the next (`waiting`: messages are
+/// dispatched and no pump ends), from then on until a pump ends again. So what a message brought
+/// waits one ask interval at most.
 ///
-/// A hitch (an ask much later than the pace, or far more motion known than handed out) is
-/// handed all the motion known at once, as before, and does not move the delay: the camera is
-/// not left behind the hand after it.
+/// A hitch (an ask much later than the pace) is handed all the motion dated, as before, and one
+/// with far more motion known than handed out all up to its place; neither moves the delay: the
+/// camera is not left behind the hand after it.
 #[derive(Clone, Default)]
 struct Even {
     /// Motion that messages brought and no finished pump has dated yet (counts).
@@ -243,6 +246,8 @@ struct Even {
     step: f64,
     /// How far behind the ask the hand-out runs.
     delay: f64,
+    /// Motion was waiting for its pump at the last ask and no pump has ended since.
+    waiting: bool,
 }
 
 impl Even {
@@ -265,6 +270,7 @@ impl Even {
             self.lumps.push_back((from, to, dx as f32, dy as f32));
         }
         self.pumped = now;
+        self.waiting = false;
     }
 
     /// Drops the motion not yet handed out.
@@ -309,7 +315,7 @@ impl Even {
             self.step + (interval.min(EVEN_LONG * self.step) - self.step) / 8.0
         };
         self.last_ask = now;
-        if self.pumped == 0 || now.saturating_sub(self.pumped) >= LIVE_US {
+        if self.pumped == 0 || now.saturating_sub(self.pumped) >= LIVE_US || self.waiting {
             return self.whole();
         }
         let pumped = self.pumped.min(now);
@@ -321,9 +327,12 @@ impl Even {
         let target = now as f64 - self.delay;
         let ahead = self.tau + self.step;
         let mut tau = ahead + (target - ahead) * EVEN_PULL;
-        // A hitch, or far behind where it should be (the frame after a hitch, whose pump brings
-        // the hitch's motion): all that is known now, as a frame that long turns the camera.
-        if long || target - ahead > EVEN_BEHIND * self.step || (target - tau).abs() > 4.0 * self.step {
+        if long {
+            // A hitch: all the motion a pump has dated, as a frame that long turns the camera.
+            tau = pumped as f64;
+        } else if target - ahead > EVEN_BEHIND * self.step || (target - tau).abs() > 4.0 * self.step {
+            // Far behind its place (the frame after a hitch, whose pump brings the hitch's
+            // motion): up to its place at once.
             tau = target;
         }
         let tau = tau.min(pumped as f64).max(self.tau);
@@ -340,6 +349,9 @@ impl Even {
             self.lumps.pop_front();
         }
         self.tau = tau;
+        // What is waiting now may belong to a pump under way (it ends in a moment and dates it);
+        // still waiting at the next ask, it is handed out whole there.
+        self.waiting = self.pending != (0, 0);
         (x, y)
     }
 }
@@ -709,6 +721,28 @@ mod tests {
         }
     }
 
+    /// A hitch whose pump ends later in the frame than usual, 4 ms before the ask and not 26:
+    /// the ask is handed all that pump dated, as the plain hand-out does, not only the motion
+    /// up to its usual place behind the ask.
+    #[test]
+    fn a_hitch_whose_pump_comes_late_is_handed_all_that_its_pump_dated() {
+        let mut asks = Vec::new();
+        let mut at = 1_000_000u64;
+        for i in 0..160 {
+            at += if i == 100 { 54_000 } else { 30_000 };
+            asks.push(at);
+        }
+        let pumps: Vec<u64> = asks.iter().enumerate().map(|(i, a)| if i == 100 { a - 4_000 } else { a - 26_000 }).collect();
+        let (even, plain) = run(&asks, &pumps);
+        // 76 ms of motion between the pump before and the hitch's, then 8 ms to the next pump.
+        assert_eq!(&plain[100..102], &[152.0, 16.0], "plain");
+        assert!((even[100] - 152.0).abs() < 1.0, "the hitch: {:?}", &even[98..104]);
+        assert!((even[101] - 16.0).abs() < 1.0, "the ask after it, its pump 8 ms later: {:?}", &even[98..104]);
+        for v in &even[102..] {
+            assert!((v - 60.0).abs() < 3.0, "after the hitch: {v}");
+        }
+    }
+
     #[test]
     fn a_hitch_does_not_leave_the_camera_further_behind_the_hand() {
         let mut even = Even::default();
@@ -875,29 +909,64 @@ mod tests {
         assert_eq!(even.take(1_090_000), (-6.0, 4.0));
     }
 
-    /// The title stops pumping the way we see (no pump for [`LIVE_US`]) while messages still
-    /// bring motion: what is kept is handed out whole and nothing is lost.
+    /// Messages go on bringing motion and no pump ends any more (no `PeekMessageA` finds the
+    /// queue empty). What was waiting at one ask is handed out at the next, and from then on
+    /// every ask is handed all that came since the last, as with no pump: nothing waits longer
+    /// than one ask interval.
     #[test]
-    fn a_pump_that_stops_coming_does_not_keep_the_motion() {
+    fn motion_no_pump_dates_waits_one_ask_at_most() {
         let mut even = Even::default();
         let mut at = 1_000_000u64;
-        let (mut given, mut handed) = (0i64, 0.0f64);
-        for i in 0..80 {
+        let mut handed = Vec::new();
+        for i in 0..50 {
             at += 30_000;
             even.add(60, 0);
             if i < 40 {
                 even.pump(at - 26_000);
             }
-            let (x, _) = even.take(at);
-            if i > 0 {
-                given += 60;
-                handed += f64::from(x);
-            }
-            if i > 45 {
-                assert_eq!(x, 60.0, "ask {i}: whole, as with no pump");
-            }
+            handed.push(even.take(at).0);
         }
-        assert!((handed - given as f64).abs() < 0.5, "handed {handed} of {given}");
+        assert_eq!(&handed[36..40], &[60.0; 4], "settled, a pump 26 ms before each ask");
+        // The first ask without its pump (56 ms after the last one) cannot tell its 60 counts
+        // from a pump under way; the next (86 ms) hands out both, the third (116 ms) its own.
+        assert_eq!(&handed[40..46], &[0.0, 120.0, 60.0, 60.0, 60.0, 60.0]);
+        // A pump ends again: its motion is dated and the hand-out is even again.
+        let mut again = Vec::new();
+        for _ in 0..40 {
+            at += 30_000;
+            even.add(60, 0);
+            even.pump(at - 26_000);
+            again.push(even.take(at).0);
+        }
+        // All of it but the first ask's (which starts the clock) is handed out or still kept.
+        let kept = even.whole().0;
+        let total: f32 = handed.iter().chain(&again).skip(1).sum();
+        assert!((total + kept - 89.0 * 60.0).abs() < 0.5, "nothing lost or made: {total} handed, {kept} kept");
+        for v in &again[20..] {
+            assert!((v - 60.0).abs() < 3.0, "even again: {v}");
+        }
+    }
+
+    /// The mouse rests and pumps stop being noted for longer than [`LIVE_US`] (the mouse let go
+    /// of and taken again without the camera's asks stopping is the same): motion that then
+    /// comes with no pump is handed out whole at once.
+    #[test]
+    fn after_a_silence_of_pumps_motion_is_handed_out_whole_at_once() {
+        let mut even = Even::default();
+        let mut at = 1_000_000u64;
+        for _ in 0..40 {
+            at += 30_000;
+            even.add(60, 0);
+            even.pump(at - 26_000);
+            let _ = even.take(at);
+        }
+        for _ in 0..5 {
+            at += 30_000;
+            assert_eq!(even.take(at), (0.0, 0.0));
+        }
+        at += 30_000;
+        even.add(42, -7);
+        assert_eq!(even.take(at), (42.0, -7.0));
     }
 
     #[test]
