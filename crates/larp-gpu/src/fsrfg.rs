@@ -53,8 +53,11 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
+/// (4.0.2), plus 4.0.1 for Proton/GE-Proton AMD ML FG providers (`4.0.1 *`)
+/// that reject `CreateVersion` 4.0.2 with `FFX_API_RETURN_ERROR_PARAMETER` (6).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION_401: u32 = (4 << 22) | 1;
+const ERROR_PARAMETER: u32 = 6;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -299,13 +302,14 @@ impl Context {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        let create_once = |pin: Option<u64>, header_ver: Option<u32>| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
-            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: header_ver.unwrap_or(0) };
+            let first: *mut Header = if header_ver.is_some() { &mut version.header } else { after };
             let mut desc = CreateDesc {
-                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: first },
                 flags,
                 display: size,
                 max_render: render,
@@ -315,6 +319,18 @@ impl Context {
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            Ok((result, handle))
+        };
+        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+            let (mut result, mut handle) = create_once(pin, Some(HEADERS_VERSION))?;
+            if result == ERROR_PARAMETER && handle.is_null() {
+                tracing::warn!(result, "FSR frame generation: CreateVersion 4.0.2 refused; retrying with 4.0.1");
+                (result, handle) = create_once(pin, Some(HEADERS_VERSION_401))?;
+                if result == ERROR_PARAMETER && handle.is_null() {
+                    tracing::warn!(result, "FSR frame generation: CreateVersion 4.0.1 refused; retrying without CreateVersion");
+                    (result, handle) = create_once(pin, None)?;
+                }
+            }
             Ok((result, handle))
         };
         // AMD's runtime only: DittoSR's answers no version query.
