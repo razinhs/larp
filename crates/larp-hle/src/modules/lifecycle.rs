@@ -466,12 +466,21 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+/// The title's message pump: noted (`crate::mousehook::pump_note`: the mouse camera dates the
+/// motion a pump brings by it), then the host's own.
+pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32 {
+    crate::mousehook::pump_note();
+    // SAFETY: the title's own arguments, forwarded.
+    unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "lifecycle",
         dlls: &[
             "api-ms-win-core-psm-appnotify-*",
             "ext-ms-win-rtcore-ntuser-window-*",
+            "ext-ms-win-rtcore-ntuser-message-ansi-*",
         ],
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
@@ -480,6 +489,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(PeekMessageA),
         ],
     }
 }
