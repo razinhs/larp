@@ -15,6 +15,8 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
+`larp.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
+
 ---
 
 ## 2. Environment Variables (`LARP_*`)
@@ -95,6 +97,11 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
@@ -182,6 +189,6 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`. Every source goes through the pool, largest first; each `dxc` peaks near 260 MB, so the default stays near 1 GB. |
 | `LARP_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
-| `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
+| `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_TITLE_TEXTURES_IN_HEAPS` | `1`, `on`, `true`, `yes` to enable | off | **Linux/Proton only; ignored on native Windows.** Places the title's sampled texture objects (not render or depth targets) in larp's D3D12 Memory Allocator heaps instead of committing each one, so a late read after the title frees a texture lands in memory that is still mapped (#1181: vkd3d-proton frees a committed texture's chunk with its last texture). Does not change the warm manifest. Experimental, in the Linux test builds. |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |

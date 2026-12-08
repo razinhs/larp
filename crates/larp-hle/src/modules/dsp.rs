@@ -17,8 +17,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 mod convolution;
 mod fft;
@@ -38,6 +38,36 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
+
+/// Whether the CPU convolution reverb is enabled. Read once so the audio
+/// command path does not query the process environment for every block.
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for i in 0..BLOCK_SIZE {
+        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+    }
+}
 
 pub struct Dsp {
     max_streams: u32,
@@ -228,7 +258,11 @@ pub extern "system" fn XDspSubmitCommand(
                     std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
                 )
             };
-            conv.process(input, output, command.gains);
+            if reverb_enabled() {
+                conv.process(input, output, command.gains);
+            } else {
+                dry_passthrough(input, output, command.gains);
+            }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
@@ -286,6 +320,25 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some("off")));
+        assert!(!reverb_enabled_value(Some(" false ")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {

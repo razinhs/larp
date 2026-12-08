@@ -93,6 +93,11 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            // A concurrent process may have published the same key while we
+            // converted. If the destination now exists, treat it as a hit.
+            if path.is_file() {
+                return Ok(path.clone());
+            }
         }
         published?;
         Ok(path.clone())
@@ -242,6 +247,56 @@ mod tests {
                 });
             }
         });
+    }
+
+    struct KeyHelper;
+
+    impl Converter for KeyHelper {
+        fn id(&self) -> &'static str {
+            "test.cache"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, _input: &[u8]) -> Result<Vec<u8>> {
+            unreachable!("KeyHelper only computes cache keys")
+        }
+    }
+
+    #[test]
+    fn concurrent_publisher_final_file_is_accepted() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let published = b"published-by-concurrent-process".to_vec();
+        let published_for_closure = published.clone();
+        // Stands in for a concurrent process that published the same key and
+        // still holds the file open without sharing, so our rename cannot
+        // replace it and fails even though the destination exists.
+        let holder: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+        #[cfg(windows)]
+        let holder_for_closure = Arc::clone(&holder);
+        let converter = TestConverter(move |input: &[u8]| {
+            let key = CacheKey::new(&KeyHelper, input);
+            let dest = cache.path_for(&key);
+            std::fs::create_dir_all(dest.parent().expect("hashed path has a parent")).unwrap();
+            std::fs::write(&dest, &published_for_closure).unwrap();
+            // Compile-time gate: `std::os::windows` does not exist on other
+            // targets, so a runtime `cfg!(windows)` would not compile there.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&dest)
+                    .unwrap();
+                *holder_for_closure.lock().unwrap() = Some(file);
+            }
+            Ok(published_for_closure.clone())
+        });
+        let path = cache.get_or_convert(&converter, b"race").unwrap();
+        drop(holder.lock().unwrap().take());
+        assert_eq!(std::fs::read(&path).unwrap(), published);
     }
 
     #[test]

@@ -36,19 +36,39 @@ pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
-    let mut times: Vec<f64> = list
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    times.sort_by(f64::total_cmp);
+    let times = parse_times(&list);
     let start = std::time::Instant::now();
     std::thread::spawn(move || {
-        for t in times {
-            let at = std::time::Duration::from_secs_f64(t.max(0.0));
+        for at in times {
             std::thread::sleep(at.saturating_sub(start.elapsed()));
             dump_stacks();
         }
     });
+}
+
+/// Parses the comma-separated seconds of `LARP_STACKS` into sorted
+/// durations. Non-finite or overflowing values saturate to
+/// [`std::time::Duration::MAX`] instead of panicking (which would kill the
+/// dump thread and print no stacks at all); finite negatives clamp to
+/// zero, as before (non-finite values, including `-inf`, saturate to MAX).
+fn parse_times(list: &str) -> Vec<std::time::Duration> {
+    let mut times: Vec<std::time::Duration> = list
+        .split(',')
+        .filter_map(|t| t.trim().parse::<f64>().ok())
+        .map(|t| {
+            if !t.is_finite() {
+                std::time::Duration::MAX
+            } else if t <= 0.0 {
+                std::time::Duration::ZERO
+            } else if t >= u64::MAX as f64 {
+                std::time::Duration::MAX
+            } else {
+                std::time::Duration::from_secs_f64(t)
+            }
+        })
+        .collect();
+    times.sort();
+    times
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
@@ -222,5 +242,33 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_times;
+
+    /// Valid inputs are unchanged by the clamp: sorted, exact durations.
+    #[test]
+    fn parse_times_keeps_valid_values() {
+        assert_eq!(
+            parse_times("5,2.5"),
+            vec![
+                std::time::Duration::from_secs_f64(2.5),
+                std::time::Duration::from_secs_f64(5.0)
+            ]
+        );
+    }
+
+    /// Non-finite or overflowing values saturate instead of panicking:
+    /// pre-fix, `Duration::from_secs_f64(inf)` panicked and killed the dump
+    /// thread, so no stacks were ever printed.
+    #[test]
+    fn parse_times_saturates_non_finite() {
+        assert_eq!(
+            parse_times("inf,1e30"),
+            vec![std::time::Duration::MAX, std::time::Duration::MAX]
+        );
     }
 }
