@@ -1176,6 +1176,58 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
 static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+static PHASE_STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PHASE_DIV: [std::sync::atomic::AtomicU8; 256] = [const { std::sync::atomic::AtomicU8::new(1) }; 256];
+static PHASE_STAGGER: [std::sync::atomic::AtomicU8; 256] = [const { std::sync::atomic::AtomicU8::new(0) }; 256];
+static PHASE_SEQ: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_NS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_CALLS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_SKIPPED: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PHASE_NEXT_REPORT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
+
+fn maybe_report_phase_stats() {
+    let elapsed_ms = PHASE_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let next = PHASE_NEXT_REPORT_MS.load(Ordering::Relaxed);
+    if elapsed_ms < next {
+        return;
+    }
+    if PHASE_NEXT_REPORT_MS.compare_exchange(next, elapsed_ms + 5000, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let mut rows: Vec<(u32, u64, u64, u64)> = Vec::new();
+    let mut total_ns: u64 = 0;
+    for id in 0..256usize {
+        let ns = PHASE_NS[id].swap(0, Ordering::Relaxed);
+        let calls = PHASE_CALLS[id].swap(0, Ordering::Relaxed);
+        let skipped = PHASE_SKIPPED[id].swap(0, Ordering::Relaxed);
+        if calls > 0 || skipped > 0 {
+            total_ns += ns;
+            rows.push((id as u32, ns, calls, skipped));
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    let names = PHASE_NAMES.get();
+    let mut parts = Vec::with_capacity(16);
+    for (id, ns, calls, skipped) in rows.into_iter().take(16) {
+        let label = names.and_then(|v| v.get(id as usize)).map_or("phase", |n| n.0);
+        let ms_total = ns as f64 / 1_000_000.0;
+        let ms_call = if calls > 0 { ms_total / calls as f64 } else { 0.0 };
+        if skipped > 0 {
+            parts.push(format!("{label}: {ms_total:.1}ms ({calls}x {ms_call:.2}ms, skip={skipped})"));
+        } else {
+            parts.push(format!("{label}: {ms_total:.1}ms ({calls}x {ms_call:.2}ms)"));
+        }
+    }
+    tracing::info!(
+        total_cpu_ms = format!("{:.1}", total_ns as f64 / 1_000_000.0),
+        phases = %parts.join("; "),
+        "render phases CPU (5s window, LARP_PHASE_STATS=1)"
+    );
+}
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
@@ -1185,20 +1237,66 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+    let idx = id as usize;
+    if idx < 256 {
+        let div = PHASE_DIV[idx].load(Ordering::Relaxed);
+        if div > 1 {
+            let seq = PHASE_SEQ[idx].fetch_add(1, Ordering::Relaxed);
+            let stagger = u64::from(PHASE_STAGGER[idx].load(Ordering::Relaxed));
+            if (seq + stagger) % u64::from(div) != 0 {
+                if PHASE_STATS_ON.load(Ordering::Relaxed) {
+                    PHASE_SKIPPED[idx].fetch_add(1, Ordering::Relaxed);
+                }
+                return 0;
+            }
+        }
+    }
+    let names = PHASE_NAMES.get().and_then(|names| names.get(idx)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let stats = PHASE_STATS_ON.load(Ordering::Relaxed);
+    let t0 = stats.then(std::time::Instant::now);
     let result = original(phase);
+    if let Some(t0) = t0 {
+        if idx < 256 {
+            PHASE_NS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PHASE_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        maybe_report_phase_stats();
+    }
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client (or when `LARP_PHASE_STATS=1` /
+/// `LARP_PHASE_DIV` is set): detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of the
+/// card's time are grouped by the phase whose work they are. Call before the
+/// title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let stats_on = std::env::var("LARP_PHASE_STATS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "ON" | "TRUE"));
+    let mut div_count = 0usize;
+    let mut div_summary = Vec::new();
+    if let Ok(spec) = std::env::var("LARP_PHASE_DIV") {
+        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (id_s, div_s) = item.split_once(':').unwrap_or((item, "2"));
+            if let (Ok(id), Ok(div)) = (id_s.trim().parse::<usize>(), div_s.trim().parse::<u8>()) {
+                if id < 256 && (2..=8).contains(&div) {
+                    PHASE_DIV[id].store(div, Ordering::Relaxed);
+                    PHASE_STAGGER[id].store((div_count % usize::from(div)) as u8, Ordering::Relaxed);
+                    div_summary.push(format!("{id}:1/{div}"));
+                    div_count += 1;
+                }
+            }
+        }
+    }
+    if stats_on {
+        PHASE_STATS_ON.store(true, Ordering::Relaxed);
+        let _ = PHASE_EPOCH.set(std::time::Instant::now());
+    }
+    if !larp_tracy::ON && !stats_on && div_count == 0 {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1223,7 +1321,12 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Ok(()) => tracing::info!(
+            stats_on,
+            staggered = %div_summary.join(","),
+            "hook: frame_render_phase_invoke at title+{:#x} (render phases)",
+            f.rva
+        ),
         Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
     }
 }
