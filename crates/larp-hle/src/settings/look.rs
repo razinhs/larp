@@ -124,6 +124,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
+    (
+        "look.tab.performance",
+        &[("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"])],
+    ),
 ];
 
 /// The untested options' tabs, by their keys.
@@ -1762,6 +1766,17 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn performance_tab_includes_draw_and_density_sliders() {
+        let perf = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.performance")
+            .expect("performance tab");
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"draw_scale")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"crowd_density")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"traffic_density")));
     }
 
     fn sample(ask_reset: bool) -> View {
