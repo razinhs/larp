@@ -2695,13 +2695,20 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`Self::set_table`] with the fill noted taken already
+    /// (`crate::tablefill::noted`, on the thread that filled it: a list
+    /// written down is translated on another, `crate::list::thin`).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -3545,6 +3552,8 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                // (Not while the title rewrites a global table: `crate::list::thin`.)
+                let _reading = crate::list::table_reading();
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {

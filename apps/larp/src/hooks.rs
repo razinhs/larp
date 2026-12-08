@@ -1380,6 +1380,9 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    // Lists written down (`LARP_DEFER_LISTS`): what was recorded so far is
+    // translated first, and nothing is while the table is rewritten.
+    let _drained = larp_hle::thin_drain();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
