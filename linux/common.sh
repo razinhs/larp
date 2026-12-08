@@ -682,3 +682,217 @@ larp_reexec_in_nix() {
   export LARP_IN_NIX_SHELL=1
   exec nix develop "path:$(larp_url_encode_path "$flake_dir")" -c "$script_path" "$@"
 }
+
+# Keeping the screen awake while the game runs. The game reads gamepads
+# through Wine, which the display server does not count as user activity, and
+# Wine's power-request calls (SetThreadExecutionState, PowerSetRequest) are
+# stubs, so nothing else stops the screensaver or DPMS from blanking the
+# screen mid-game. LARP_LINUX_INHIBIT_IDLE=0 turns this off.
+#
+# Two mechanisms, each one a no-op where it does not apply:
+#   * GNOME and KDE sessions (Wayland or X11): a session-bus inhibitor, held
+#     by gnome-session-inhibit / kde-inhibit. Such an inhibitor lasts only as
+#     long as the D-Bus connection that asked for it, so a one-shot `gdbus
+#     call` would release it at once; the tool stays up around a watchdog
+#     command that ends when this script does.
+#   * X11 sessions without a running session inhibitor: the X server's own
+#     screensaver and DPMS are switched off and put back to what `xset q`
+#     reported, for desktops without an inhibitor service (tiling window
+#     managers). Not under gamescope (Steam Deck Game Mode): xset there
+#     reaches only its nested Xwayland. The old settings are also saved to
+#     $XDG_RUNTIME_DIR, one file per display, so the next launch on that
+#     display restores them after a SIGKILL, whether or not it changes them
+#     again.
+LARP_IDLE_HOLDER_PID=""
+LARP_IDLE_XSET_TIMEOUT=""
+LARP_IDLE_XSET_CYCLE=""
+LARP_IDLE_XSET_DPMS=0
+LARP_IDLE_XSET_SAVED=""
+
+larp_inhibit_idle_enabled() {
+  local value="${LARP_LINUX_INHIBIT_IDLE:-1}"
+  value="${value,,}"
+  [[ "$value" != "0" && "$value" != "off" && "$value" != "false" && "$value" != "no" ]]
+}
+
+# Prints "<screensaver timeout> <cycle> <dpms: on|off|none>" from `xset q`;
+# fails when the X server does not answer.
+larp_xset_idle_state() {
+  local line timeout="" cycle="" dpms="none"
+  while IFS= read -r line; do
+    if [[ "$line" =~ timeout:[[:space:]]*([0-9]+)[[:space:]]+cycle:[[:space:]]*([0-9]+) ]]; then
+      timeout="${BASH_REMATCH[1]}"
+      cycle="${BASH_REMATCH[2]}"
+    elif [[ "$line" == *"DPMS is Enabled"* ]]; then
+      dpms="on"
+    elif [[ "$line" == *"DPMS is Disabled"* ]]; then
+      dpms="off"
+    fi
+  done < <(xset q 2>/dev/null)
+  [[ -n "$timeout" ]] || return 1
+  printf '%s %s %s\n' "$timeout" "$cycle" "$dpms"
+}
+
+# Succeeds while the inhibitor started by larp_inhibit_idle_start is still a
+# running child of this shell; a PID that has exited may belong to another
+# process by now.
+larp_idle_holder_running() {
+  [[ -n "$LARP_IDLE_HOLDER_PID" ]] || return 1
+  local running
+  running=" $(jobs -pr) "
+  running="${running//$'\n'/ }"
+  [[ "$running" == *" $LARP_IDLE_HOLDER_PID "* ]]
+}
+
+# Succeeds when the X server's screensaver and DPMS are the ones that blank
+# this screen and xset is there to change them.
+larp_xset_applies() {
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:"
+  desktop="${desktop^^}"
+  [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-x11}" != "wayland" ]] \
+    && [[ -z "${GAMESCOPE_WAYLAND_DISPLAY:-}" && "$desktop" != *:GAMESCOPE:* ]] \
+    && command -v xset >/dev/null 2>&1
+}
+
+# Prints the file that holds the settings to put back on this display; fails
+# without $XDG_RUNTIME_DIR or $DISPLAY.
+larp_xset_saved_file() {
+  [[ -n "${XDG_RUNTIME_DIR:-}" && -n "${DISPLAY:-}" ]] || return 1
+  printf '%s/larp-xset-idle-%s\n' "$XDG_RUNTIME_DIR" "${DISPLAY//[^A-Za-z0-9._-]/_}"
+}
+
+# Prints the start time of process <pid> (field 22 of /proc/<pid>/stat, in
+# clock ticks since boot); fails without /proc or that process.
+larp_proc_start_time() {
+  local stat
+  local -a fields
+  { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+  # The command name (field 2) is in parentheses and may hold spaces.
+  read -r -a fields <<< "${stat##*) }"
+  [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
+# Puts back the settings a launcher that was killed (SIGKILL) left in <file>:
+# "<pid> <start time or -> <display> <timeout or -> <cycle or ->
+# <dpms: 1 if switched off>". Fails while that launcher is still running; the
+# settings are its to restore.
+larp_xset_restore_saved() {
+  local file="$1" pid="" start="" display="" timeout="" cycle="" dpms="" now
+  [[ -f "$file" ]] || return 0
+  read -r pid start display timeout cycle dpms < "$file" || true
+  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    # Another process may have the dead launcher's PID by now; the start time
+    # tells them apart. Without /proc, the PID alone has to do.
+    now="$(larp_proc_start_time "$pid")" || now="-"
+    [[ "$start" != "-" && "$now" != "-" && "$start" != "$now" ]] || return 1
+  fi
+  if [[ "$display" == "$DISPLAY" ]]; then
+    [[ "$timeout" == "-" ]] || xset s "$timeout" "$cycle" 2>/dev/null || true
+    [[ "$dpms" != "1" ]] || xset +dpms 2>/dev/null || true
+  fi
+  rm -f "$file"
+  return 0
+}
+
+# Switches the X server's screensaver and DPMS off, recording the old settings
+# in <saved file> (none if empty).
+larp_xset_idle_start() {
+  local saved="$1" state timeout cycle dpms start
+  state="$(larp_xset_idle_state)" || return 0
+  read -r timeout cycle dpms <<< "$state"
+
+  # What will be changed is recorded first, so that a signal arriving while
+  # xset runs still finds it to put back.
+  [[ "$timeout" -eq 0 ]] || { LARP_IDLE_XSET_TIMEOUT="$timeout"; LARP_IDLE_XSET_CYCLE="$cycle"; }
+  [[ "$dpms" != "on" ]] || LARP_IDLE_XSET_DPMS=1
+  [[ -n "$LARP_IDLE_XSET_TIMEOUT" || "$LARP_IDLE_XSET_DPMS" -eq 1 ]] || return 0
+  start="$(larp_proc_start_time "$$")" || start="-"
+  if [[ -n "$saved" ]] && printf '%s %s %s %s %s %s\n' "$$" "$start" "$DISPLAY" \
+    "${LARP_IDLE_XSET_TIMEOUT:--}" "${LARP_IDLE_XSET_CYCLE:--}" "$LARP_IDLE_XSET_DPMS" \
+    > "$saved" 2>/dev/null; then
+    LARP_IDLE_XSET_SAVED="$saved"
+  fi
+
+  if [[ -n "$LARP_IDLE_XSET_TIMEOUT" ]] && ! xset s off 2>/dev/null; then
+    LARP_IDLE_XSET_TIMEOUT=""
+  fi
+  if [[ "$LARP_IDLE_XSET_DPMS" -eq 1 ]] && ! xset -dpms 2>/dev/null; then
+    LARP_IDLE_XSET_DPMS=0
+  fi
+  if [[ -n "$LARP_IDLE_XSET_TIMEOUT" || "$LARP_IDLE_XSET_DPMS" -eq 1 ]]; then
+    printf 'info: keeping the screen awake while the game runs (xset; restored on exit).\n' >&2
+  fi
+}
+
+# Call as `larp_inhibit_idle_start || true`: a failure here (a closed standard
+# error, say) must not stop the game from starting.
+larp_inhibit_idle_start() {
+  # Settings a killed launcher left changed are put back first, also when
+  # this launch will not change them (turned off, or an inhibitor is held).
+  local saved="" saved_owned=0
+  if saved="$(larp_xset_saved_file)"; then
+    larp_xset_restore_saved "$saved" || saved_owned=1
+  fi
+  larp_inhibit_idle_enabled || return 0
+
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
+  desktop="${desktop^^}"
+  local -a inhibitor=()
+  case "$desktop" in
+    *:GNOME:*)
+      tool="gnome-session-inhibit"
+      inhibitor=(gnome-session-inhibit --inhibit idle --reason "larp is running")
+      ;;
+    *:KDE:*)
+      tool="kde-inhibit"
+      inhibitor=(kde-inhibit --power --screenSaver)
+      ;;
+  esac
+  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
+      >/dev/null 2>&1 &
+    LARP_IDLE_HOLDER_PID=$!
+    # Without a session bus the tool fails at once.
+    sleep 0.5
+    if larp_idle_holder_running; then
+      printf 'info: keeping the screen awake while the game runs (%s).\n' "$tool" >&2
+    else
+      LARP_IDLE_HOLDER_PID=""
+      printf 'info: %s exited at once, so it is not keeping the screen awake.\n' "$tool" >&2
+    fi
+  elif [[ -n "$tool" ]]; then
+    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
+  fi
+
+  # A desktop that holds an inhibitor manages the X server's settings itself;
+  # a launcher still running on this display has already changed them.
+  if [[ -z "$LARP_IDLE_HOLDER_PID" && "$saved_owned" -eq 0 ]] && larp_xset_applies; then
+    larp_xset_idle_start "$saved"
+  fi
+  return 0
+}
+
+# Undoes larp_inhibit_idle_start; safe to call more than once.
+larp_inhibit_idle_stop() {
+  if larp_idle_holder_running; then
+    # Not waited for: an inhibitor that ignored SIGTERM must not keep the
+    # launcher from exiting; its watchdog ends within a second of that.
+    kill "$LARP_IDLE_HOLDER_PID" 2>/dev/null || true
+  fi
+  LARP_IDLE_HOLDER_PID=""
+  if [[ -n "$LARP_IDLE_XSET_TIMEOUT" ]]; then
+    xset s "$LARP_IDLE_XSET_TIMEOUT" "$LARP_IDLE_XSET_CYCLE" 2>/dev/null || true
+    LARP_IDLE_XSET_TIMEOUT=""
+  fi
+  if [[ "$LARP_IDLE_XSET_DPMS" -eq 1 ]]; then
+    xset +dpms 2>/dev/null || true
+    LARP_IDLE_XSET_DPMS=0
+  fi
+  if [[ -n "$LARP_IDLE_XSET_SAVED" ]]; then
+    rm -f "$LARP_IDLE_XSET_SAVED"
+    LARP_IDLE_XSET_SAVED=""
+  fi
+  return 0
+}
