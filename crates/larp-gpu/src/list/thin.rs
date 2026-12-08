@@ -59,8 +59,8 @@ fn chunk() -> usize {
     CHUNK
 }
 
-/// Translating threads with a lock of their own ([`REWRITE`]); more share
-/// the last.
+/// Translating threads with a lock of their own of each table ([`LOCKS`]);
+/// more share the last.
 const MOST_THREADS: usize = 32;
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
@@ -472,47 +472,96 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     out
 }
 
-/// Before the title rewrites a global block's table (once a frame): keeps
-/// translation out for the rewrite (the guard returned), so that no draw
-/// being translated reads the table while it is rewritten. (Waiting first
-/// for everything handed over to be translated cost the title's threads
-/// ~119 ms a frame at a heavy spot; the lock alone, taken per draw, ~6 ms.)
+/// Before the title rewrites a global block's table (once a frame): while the
+/// returned guard lives, each persistent table this thread writes is kept from
+/// the draws being translated, from its first write on ([`table_writing`]).
+/// The caller lets one rewrite run at a time (the front end's lock): a rewrite
+/// takes tables' locks in the order it writes them. (Waiting first for
+/// everything handed over to be translated cost the title's threads ~119 ms a
+/// frame at a heavy spot.)
 pub(crate) fn drain() -> Option<Rewriting> {
-    if !on() {
-        return None;
-    }
-    Some(rewriting())
+    on().then(Rewriting::begin)
 }
 
-/// A lock per translating thread (and one for the others), each on its own
-/// cache line: a draw being translated reads the global tables under its
-/// thread's ([`reading`]); a rewrite takes them all ([`rewriting`]). Round 7
-/// held one lock for a whole chunk, and the title's render workers waited
-/// ~40% of their time to rewrite (xperf r7-thr8).
+/// The title's persistent tables: 62 global blocks, two frame halves each. A
+/// set of them is a `u128`; more tables would share locks.
+const TABLES: usize = 128;
+
+/// Per persistent table, a lock per translating thread (and one for the
+/// others), each on its own cache line: a draw being translated reads a table
+/// under its thread's ([`reading`]); a rewrite takes them all. With one lock
+/// for all tables every draw stayed out of any rewrite: in a trace of a heavy
+/// spot, seven or eight of eight translating threads stood at it a quarter of
+/// the time a submission waited for them. A draw holds one table's lock at a
+/// time and waits for no other, so a rewrite may take them in any order.
 #[repr(align(64))]
 struct Shard(std::sync::RwLock<()>);
 const SHARDS: usize = MOST_THREADS + 1;
-static REWRITE: [Shard; SHARDS] = [const { Shard(std::sync::RwLock::new(())) }; SHARDS];
+static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwLock::new(())) }; SHARDS] }; TABLES];
+
+/// The locks a table has in use: one for each translating thread and one for
+/// the others.
+fn lanes() -> usize {
+    static LANES: OnceLock<usize> = OnceLock::new();
+    *LANES.get_or_init(|| threads().min(MOST_THREADS) + 1)
+}
 
 thread_local! {
-    /// This thread's lock of [`REWRITE`].
+    /// This thread's lock of each table.
     static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_THREADS) };
+    /// A rewrite is under way on this thread, the tables it has locked, and
+    /// their locks.
+    static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+    static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A rewrite of a global table under way: no draw reads one.
-pub(crate) struct Rewriting(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuard<'static, ()>>);
+/// A rewrite of a global table under way on this thread (not `Send`: the locks
+/// it takes are the thread's).
+pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
 
-fn rewriting() -> Rewriting {
-    Rewriting(REWRITE.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())).collect())
+impl Rewriting {
+    fn begin() -> Self {
+        REWRITING.set(true);
+        Rewriting(std::marker::PhantomData)
+    }
 }
 
-/// Around a draw's reading of the global tables (`crate::draw`), with
-/// calls written down: not while one is rewritten.
-pub(crate) fn reading() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+impl Drop for Rewriting {
+    fn drop(&mut self) {
+        REWRITING.set(false);
+        LOCKED.set(0);
+        HELD.with_borrow_mut(Vec::clear);
+    }
+}
+
+/// Whether this thread is rewriting a global table.
+pub(crate) fn rewriting() -> bool {
+    REWRITING.get()
+}
+
+/// Persistent table `i` is about to be written on this thread: in a rewrite,
+/// no draw reads it until the rewrite ends.
+pub(crate) fn table_writing(i: u32) {
+    let table = i as usize % TABLES;
+    if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
+        return;
+    }
+    HELD.with_borrow_mut(|held| {
+        held.extend(LOCKS[table][..lanes()].iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
+    });
+    LOCKED.set(LOCKED.get() | 1 << table);
+}
+
+/// Around a draw's reading of persistent table `i` (`crate::draw`), with
+/// calls written down: not while it is rewritten.
+pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
     if !on() {
         return None;
     }
-    Some(REWRITE[SHARD.get()].0.read().unwrap_or_else(|e| e.into_inner()))
+    let lane = SHARD.get().min(lanes() - 1);
+    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,3 +1199,30 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod table_lock_tests {
+    use super::*;
+
+    /// No lock of table `i` is held for writing.
+    fn free(i: usize) -> bool {
+        LOCKS[i][..lanes()].iter().all(|s| s.0.try_read().is_ok())
+    }
+
+    #[test]
+    fn a_rewrite_keeps_draws_from_the_tables_it_writes_and_no_others() {
+        // Outside a rewrite nothing is taken.
+        table_writing(6);
+        assert!(free(6));
+        let rewrite = Rewriting::begin();
+        assert!(free(6) && free(9));
+        table_writing(6);
+        table_writing(6);
+        assert!(!free(6) && free(9));
+        // A second table of the same rewrite (a block's setter binding another).
+        table_writing(9);
+        assert!(!free(6) && !free(9));
+        drop(rewrite);
+        assert!(free(6) && free(9) && !rewriting());
+    }
+}

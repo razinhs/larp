@@ -3125,17 +3125,28 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
-/// Before the title rewrites a global block's table: what was handed over
-/// so far is translated first, and none is translated while the returned
-/// guard lives (none unless lists are written down).
+/// Before the title rewrites a global block's table (the caller lets one
+/// rewrite run at a time): while the returned guard lives, the persistent
+/// tables this thread writes are kept from draws being translated (none unless
+/// lists are written down).
 pub fn thin_drain() -> Option<impl Sized> {
     thin::drain()
 }
 
-/// Held around a draw's reading of the global tables (none unless list
+/// Held around a draw's reading of persistent table `i` (none unless list
 /// calls are written down: `thin`).
-pub(crate) fn table_reading() -> Option<impl Sized> {
-    thin::reading()
+pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
+    thin::reading(i)
+}
+
+/// Whether this thread is rewriting a global table.
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+/// Persistent table `i` is about to be written (`crate::tablefill`).
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
 }
 
 /// The list a submission names in place of title list `this` (with calls
