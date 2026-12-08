@@ -365,6 +365,13 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the calling thread is one of our deferred-list translator workers
+/// (`larp-list-N`), so `LARP_OPT_RECORD_PRIORITY` only raises the title's own
+/// recording threads and does not starve the submit/render threads on 6 cores.
+pub(super) fn is_translator() -> bool {
+    TRANSLATOR.get()
+}
+
 fn threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     match std::env::var("LARP_DEFER_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
